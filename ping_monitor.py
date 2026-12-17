@@ -153,7 +153,7 @@ class App:
         self.host_entry.pack(side="left", padx=(2, 8))
         self.host_entry.bind("<Return>", lambda e: self._add_host())
         ttk.Label(top, text="Timeout (ms):").pack(side="left")
-        ttk.Spinbox(top, from_=200, to=10000, increment=100, width=6,
+        ttk.Spinbox(top, from_=10, to=30000, increment=10, width=6,
                     textvariable=self.new_timeout).pack(side="left", padx=(2, 8))
         ttk.Button(top, text="+ Add", command=self._add_host).pack(side="left")
         ttk.Button(top, text="Timeout set", command=self._set_timeout_selected).pack(side="left", padx=(4, 0))
@@ -249,8 +249,8 @@ class App:
             value = int(self.new_timeout.get())
         except Exception:
             value = 0
-        if not 100 <= value <= 30000:
-            messagebox.showwarning("Bhul timeout", "Timeout 100 theke 30000 ms er moddhe din.")
+        if not 10 <= value <= 30000:
+            messagebox.showwarning("Bhul timeout", "Timeout 10 theke 30000 ms er moddhe din.")
             return None
         return value
 
@@ -277,7 +277,7 @@ class App:
             return
         value = simpledialog.askinteger(
             "Timeout", f"{w.name} ({w.host}) er timeout (ms):",
-            initialvalue=w.timeout_ms, minvalue=100, maxvalue=30000, parent=self.root,
+            initialvalue=w.timeout_ms, minvalue=10, maxvalue=30000, parent=self.root,
         )
         if value:
             w.timeout_ms = value
