@@ -9,10 +9,12 @@ Chalanor niyom (Windows):
 Kono extra package lagbe na.
 """
 
+import ipaddress
 import json
 import os
 import platform
 import re
+import socket
 import subprocess
 import sys
 import threading
@@ -34,6 +36,24 @@ DEFAULT_HOSTS = [
 
 if IS_WINDOWS:
     import winsound
+
+
+def is_ip(value):
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_ip(host):
+    """Host name theke IP ber kore. Na pele None."""
+    if is_ip(host):
+        return host
+    try:
+        return socket.gethostbyname(host)
+    except OSError:
+        return None
 
 
 def do_ping(host, timeout_ms):
@@ -62,6 +82,7 @@ class HostWorker:
     def __init__(self, name, host):
         self.name = name
         self.host = host
+        self.ip = host if is_ip(host) else None
         self.sent = 0
         self.lost = 0
         self.consecutive_lost = 0
@@ -91,7 +112,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("MyNet Ping Monitor")
-        root.geometry("980x520")
+        root.geometry("1100x520")
         root.minsize(820, 400)
 
         self.workers = []
@@ -143,17 +164,17 @@ class App:
         self.start_btn = ttk.Button(opts, text="▶ Start", command=self._toggle)
         self.start_btn.pack(side="right")
 
-        cols = ("name", "host", "status", "rtt", "sent", "lost", "loss", "recent", "down")
+        cols = ("name", "host", "ip", "status", "rtt", "sent", "lost", "loss", "recent", "down")
         self.tree = ttk.Treeview(self.root, columns=cols, show="headings")
         heads = {
-            "name": ("Name", 150), "host": ("IP / Host", 150), "status": ("Status", 90),
+            "name": ("Name", 140), "host": ("Host", 150), "ip": ("IP", 120), "status": ("Status", 90),
             "rtt": ("Last ms", 70), "sent": ("Sent", 60), "lost": ("Lost", 60),
             "loss": ("Loss %", 70), "recent": ("Sesh 20 te loss", 110),
             "down": ("Sesh loss somoy", 150),
         }
         for c, (label, w) in heads.items():
             self.tree.heading(c, text=label)
-            self.tree.column(c, width=w, anchor="center" if c not in ("name", "host") else "w")
+            self.tree.column(c, width=w, anchor="center" if c not in ("name", "host", "ip") else "w")
         self.tree.tag_configure("ok", background="#d9f7d9")
         self.tree.tag_configure("slow", background="#fff3c4")
         self.tree.tag_configure("down", background="#ffc9c9")
@@ -244,8 +265,13 @@ class App:
         w.thread.start()
 
     def _loop(self, w):
+        count = 0
         while not w.stop_event.is_set():
             started = time.time()
+            # Host name hole IP ber kori, protita 60 ping por abar check (IP bodlate pare)
+            if not is_ip(w.host) and (w.ip is None or count % 60 == 0):
+                w.ip = resolve_ip(w.host) or w.ip
+            count += 1
             try:
                 timeout = int(self.timeout.get())
             except Exception:
@@ -325,7 +351,7 @@ class App:
             else:
                 status, tag = "OK", "ok"
             vals = (
-                w.name, w.host, status,
+                w.name, "-" if is_ip(w.host) else w.host, w.ip or "...", status,
                 "-" if w.last_rtt is None else f"{w.last_rtt:.0f}",
                 w.sent, w.lost, f"{w.loss_pct:.1f}%",
                 f"{w.recent_loss_pct:.0f}%", w.last_down_at or "-",
