@@ -17,9 +17,11 @@ import re
 import socket
 import subprocess
 import sys
+import queue
 import threading
 import time
 import tkinter as tk
+from collections import deque
 from datetime import datetime
 from tkinter import messagebox, simpledialog, ttk
 
@@ -99,6 +101,8 @@ class HostWorker:
         self.consecutive_lost = 0
         self.last_rtt = None
         self.recent = []  # sesh 20 ta result (True = ok)
+        self.rtts = []  # sesh 20 ta ping er ms (loss hole None)
+        self.history = deque(maxlen=3600)  # graph er jonno (somoy, ms ba None)
         self.last_down_at = None
         self.stop_event = threading.Event()
         self.thread = None
@@ -113,9 +117,32 @@ class HostWorker:
             return 0.0
         return self.recent.count(False) / len(self.recent) * 100
 
+    @property
+    def jitter(self):
+        """Por por duita safol ping er ms er gor parthokko (sesh 20 ta theke)."""
+        diffs = [abs(a - b) for a, b in zip(self.rtts, self.rtts[1:])
+                 if a is not None and b is not None]
+        return sum(diffs) / len(diffs) if diffs else None
+
+    def sparkline(self):
+        """Sesh 20 ta ping er choto bar graph: ▁▂▃▄▅▆▇█, loss = ×"""
+        good = [v for v in self.rtts if v is not None]
+        lo = min(good, default=0)
+        rng = max(max(good, default=0) - lo, 10.0)  # 10 ms er kom uthanama choto dekhabe
+        bars = "▁▂▃▄▅▆▇█"
+        out = []
+        for v in self.rtts:
+            if v is None:
+                out.append("×")
+            else:
+                out.append(bars[min(7, int((v - lo) / rng * 7.999))])
+        return "".join(out)
+
     def reset(self):
         self.sent = self.lost = self.consecutive_lost = 0
         self.recent.clear()
+        self.rtts.clear()
+        self.history.clear()
         self.last_rtt = None
 
 
@@ -123,7 +150,7 @@ class App:
     def __init__(self, root):
         self.root = root
         root.title("MyNet Ping Monitor")
-        root.geometry("1100x520")
+        root.geometry("1280x560")
         root.minsize(820, 400)
 
         self.workers = []
@@ -133,6 +160,8 @@ class App:
         self.new_timeout = tk.IntVar(value=DEFAULT_TIMEOUT_MS)
         self.alert_after = tk.IntVar(value=1)
         self.high_ms = tk.IntVar(value=150)
+        self.up_sound = tk.BooleanVar(value=True)
+        self.graph_windows = []
         self.last_beep = 0.0
 
         self._build_ui()
@@ -172,27 +201,36 @@ class App:
         ttk.Spinbox(opts, from_=10, to=2000, increment=10, width=6,
                     textvariable=self.high_ms).pack(side="left", padx=(2, 10))
         ttk.Checkbutton(opts, text="Mute", variable=self.muted).pack(side="left")
+        ttk.Checkbutton(opts, text="Thik hole o awaj", variable=self.up_sound).pack(side="left", padx=(8, 0))
 
         self.start_btn = ttk.Button(opts, text="▶ Start", command=self._toggle)
         self.start_btn.pack(side="right")
+        ttk.Button(opts, text="Traceroute", command=self._traceroute_selected).pack(side="right", padx=4)
+        ttk.Button(opts, text="Graph", command=self._open_graph).pack(side="right")
 
-        cols = ("name", "host", "ip", "timeout", "status", "rtt", "sent", "lost", "loss", "recent", "down")
+        cols = ("name", "host", "ip", "timeout", "status", "rtt", "jitter", "spark", "sent", "lost", "loss", "recent", "down")
         self.tree = ttk.Treeview(self.root, columns=cols, show="headings")
         heads = {
             "name": ("Name", 140), "host": ("Host", 150), "ip": ("IP", 120), "timeout": ("Timeout ms", 90), "status": ("Status", 90),
-            "rtt": ("Last ms", 70), "sent": ("Sent", 60), "lost": ("Lost", 60),
+            "rtt": ("Last ms", 65), "jitter": ("Jitter ms", 70),
+            "spark": ("Sesh 20 ping", 170), "sent": ("Sent", 60), "lost": ("Lost", 60),
             "loss": ("Loss %", 70), "recent": ("Sesh 20 te loss", 110),
             "down": ("Sesh loss somoy", 150),
         }
         for c, (label, w) in heads.items():
             self.tree.heading(c, text=label)
-            self.tree.column(c, width=w, anchor="center" if c not in ("name", "host", "ip") else "w")
+            self.tree.column(c, width=w, anchor="center" if c not in ("name", "host", "ip", "spark") else "w")
         self.tree.tag_configure("ok", background="#d9f7d9")
         self.tree.tag_configure("slow", background="#fff3c4")
         self.tree.tag_configure("down", background="#ffc9c9")
         self.tree.tag_configure("idle", background="#ffffff")
         self.tree.pack(fill="both", expand=True, padx=8)
         self.tree.bind("<Double-1>", self._edit_timeout_dialog)
+        self.menu = tk.Menu(self.root, tearoff=0)
+        self.menu.add_command(label="Graph", command=self._open_graph)
+        self.menu.add_command(label="Traceroute", command=self._traceroute_selected)
+        self.menu.add_command(label="Timeout bodlao", command=lambda: self._edit_timeout_dialog(None))
+        self.tree.bind("<Button-3>", self._row_menu)
 
         self.status = ttk.Label(self.root, text="Ready", padding=6, anchor="w")
         self.status.pack(fill="x")
@@ -271,7 +309,7 @@ class App:
 
     def _edit_timeout_dialog(self, event):
         """Row e double-click korle oi host er timeout bodlano jay."""
-        iid = self.tree.identify_row(event.y)
+        iid = self.tree.identify_row(event.y) if event else (self.tree.selection() or [None])[0]
         w = next((w for w in self.workers if w.host == iid), None)
         if w is None:
             return
@@ -341,9 +379,18 @@ class App:
             ok = rtt is not None
             w.recent.append(ok)
             del w.recent[:-20]
+            w.rtts.append(rtt)
+            del w.rtts[:-20]
+            w.history.append((time.time(), rtt))
+            try:
+                need = int(self.alert_after.get())
+            except Exception:
+                need = 1
             if ok:
                 if w.consecutive_lost:
                     self._log(f"UP    {w.name} ({w.host}) {w.consecutive_lost} ta loss er por abar reply")
+                    if w.consecutive_lost >= need and self.up_sound.get():
+                        self._beep("up")
                 w.consecutive_lost = 0
                 w.last_rtt = rtt
             else:
@@ -352,29 +399,36 @@ class App:
                 w.last_rtt = None
                 w.last_down_at = datetime.now().strftime("%d-%b %H:%M:%S")
                 self._log(f"LOSS  {w.name} ({w.host}) por por {w.consecutive_lost} ta")
-                try:
-                    need = int(self.alert_after.get())
-                except Exception:
-                    need = 1
                 if w.consecutive_lost >= need:
-                    self._beep()
+                    self._beep("down")
             try:
                 interval = float(self.interval.get())
             except Exception:
                 interval = 1.0
             w.stop_event.wait(max(0.2, interval - (time.time() - started)))
 
-    def _beep(self):
+    # Loss: ekta uchu "tuk". Thik hole: niche theke upore duita choto awaj.
+    SOUNDS = {
+        "down": [(1800, 250)],
+        "up": [(900, 120), (1400, 180)],
+    }
+
+    def _beep(self, kind="down"):
         if self.muted.get():
             return
         now = time.time()
         if now - self.last_beep < 0.8:  # onek host ek sathe down hole beep jate jam na hoy
             return
         self.last_beep = now
+        tones = self.SOUNDS[kind]
         if IS_WINDOWS:
-            threading.Thread(target=lambda: winsound.Beep(1800, 250), daemon=True).start()
+            def play():
+                for freq, ms in tones:
+                    winsound.Beep(freq, ms)
+            threading.Thread(target=play, daemon=True).start()
         else:
-            self.root.after(0, self.root.bell)
+            for i in range(len(tones)):
+                self.root.after(i * 200, self.root.bell)
 
     def _log(self, msg):
         try:
@@ -411,6 +465,8 @@ class App:
             vals = (
                 w.name, w.host_name or "-", w.ip or "...", w.timeout_ms, status,
                 "-" if w.last_rtt is None else f"{w.last_rtt:.0f}",
+                "-" if w.jitter is None else f"{w.jitter:.1f}",
+                w.sparkline(),
                 w.sent, w.lost, f"{w.loss_pct:.1f}%",
                 f"{w.recent_loss_pct:.0f}%", w.last_down_at or "-",
             )
@@ -425,10 +481,251 @@ class App:
             self.status.config(text=msg)
             self.root.title(("⚠ LOSS - " if down_count else "") + "MyNet Ping Monitor")
 
+    # ---------- right-click ----------
+    def _row_menu(self, event):
+        iid = self.tree.identify_row(event.y)
+        if iid:
+            if iid not in self.tree.selection():
+                self.tree.selection_set(iid)
+            self.menu.tk_popup(event.x_root, event.y_root)
+
+    def _selected_workers(self):
+        sel = set(self.tree.selection())
+        return [w for w in self.workers if w.host in sel]
+
+    # ---------- traceroute ----------
+    def _traceroute_selected(self):
+        chosen = self._selected_workers()
+        if not chosen:
+            messagebox.showinfo("Select korun", "Table theke ekta host select korun.")
+            return
+        for w in chosen[:3]:
+            TracerouteWindow(self.root, w)
+
+    # ---------- graph ----------
+    def _open_graph(self):
+        chosen = self._selected_workers() or list(self.workers)
+        if not chosen:
+            return
+        if len(chosen) > len(GraphWindow.COLORS):
+            messagebox.showinfo(
+                "Onek host",
+                f"Graph e ek sathe {len(GraphWindow.COLORS)} tar beshi host porishkar dekhay na. "
+                f"Prothom {len(GraphWindow.COLORS)} ta dekhacchi. Beshi dekhte host select kore Graph chapun.",
+            )
+        GraphWindow(self, chosen[:len(GraphWindow.COLORS)])
+
     def _on_close(self):
         for w in self.workers:
             w.stop_event.set()
         self.root.destroy()
+
+
+class TracerouteWindow:
+    """Ekta host er traceroute (Windows e tracert) chalay ar line by line dekhay."""
+
+    def __init__(self, root, w):
+        self.root = root
+        self.proc = None
+        self.lines = queue.Queue()
+        self.win = tk.Toplevel(root)
+        self.win.title(f"Traceroute: {w.name} ({w.host})")
+        self.win.geometry("700x460")
+        frame = ttk.Frame(self.win, padding=6)
+        frame.pack(fill="both", expand=True)
+        self.text = tk.Text(frame, font=("Consolas", 10), wrap="none")
+        sb = ttk.Scrollbar(frame, command=self.text.yview)
+        self.text.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.text.pack(fill="both", expand=True)
+        self.win.protocol("WM_DELETE_WINDOW", self.close)
+
+        timeout = max(200, min(w.timeout_ms, 5000))
+        if IS_WINDOWS:
+            cmd = ["tracert", "-d", "-h", "30", "-w", str(timeout), w.host]
+        else:
+            cmd = ["traceroute", "-n", "-m", "30", "-w", str(max(1, timeout // 1000)), w.host]
+        self.text.insert("end", " ".join(cmd) + "\n\n")
+        threading.Thread(target=self._run, args=(cmd,), daemon=True).start()
+        self._poll()
+
+    def _run(self, cmd):
+        try:
+            self.proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                errors="ignore", creationflags=0x08000000 if IS_WINDOWS else 0,
+            )
+            for line in self.proc.stdout:
+                self.lines.put(line)
+            self.proc.wait()
+            self.lines.put("\n--- Shesh ---\n")
+        except FileNotFoundError:
+            self.lines.put("Traceroute command pawa jayni.\n")
+        except Exception as e:
+            self.lines.put(f"Error: {e}\n")
+
+    def _poll(self):
+        if not self.win.winfo_exists():
+            return
+        while not self.lines.empty():
+            self.text.insert("end", self.lines.get())
+            self.text.see("end")
+        self.win.after(200, self._poll)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.kill()
+        self.win.destroy()
+
+
+class GraphWindow:
+    """Selected host gulor latency (ms) line graph. Loss = lal dag (niche)."""
+
+    # Categorical rong, sobsomoy ei order e (colorblind-safe palette)
+    COLORS = ["#257de0", "#f47230", "#00b894", "#f2a600", "#ee7fac", "#008a17", "#6a4ce2"]
+    LOSS = "#dc3c3d"
+    INK, INK2, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+    RANGES = {"1 minute": 60, "5 minute": 300, "15 minute": 900, "1 ghonta": 3600}
+
+    def __init__(self, app, workers):
+        self.app = app
+        self.workers = workers
+        self.win = tk.Toplevel(app.root)
+        self.win.title("Latency graph: " + ", ".join(w.name for w in workers))
+        self.win.geometry("1000x480")
+        self.win.configure(bg="#ffffff")
+
+        bar = ttk.Frame(self.win, padding=6)
+        bar.pack(fill="x")
+        ttk.Label(bar, text="Somoy:").pack(side="left")
+        self.range = tk.StringVar(value="5 minute")
+        ttk.Combobox(bar, textvariable=self.range, values=list(self.RANGES), width=10,
+                     state="readonly").pack(side="left", padx=4)
+        self.legend = tk.Frame(bar, bg=self.win["bg"])
+        self.legend.pack(side="left", padx=16)
+        for i, w in enumerate(workers):
+            tk.Label(self.legend, text="━━", fg=self.COLORS[i], bg="#ffffff").pack(side="left")
+            tk.Label(self.legend, text=w.name + "   ", fg=self.INK2, bg="#ffffff").pack(side="left")
+        tk.Label(self.legend, text="▮", fg=self.LOSS, bg="#ffffff").pack(side="left")
+        tk.Label(self.legend, text="Loss", fg=self.INK2, bg="#ffffff").pack(side="left")
+
+        self.canvas = tk.Canvas(self.win, bg="#ffffff", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        self.canvas.bind("<Motion>", self._hover)
+        self.canvas.bind("<Leave>", lambda e: self.canvas.delete("hover"))
+        self.mouse_x = None
+        self._draw_loop()
+
+    def _geometry(self):
+        W = max(300, self.canvas.winfo_width())
+        H = max(200, self.canvas.winfo_height())
+        left, right, top, bottom = 56, 40, 12, 30
+        return W, H, left, W - right, top, H - bottom
+
+    def _draw_loop(self):
+        if not self.win.winfo_exists():
+            return
+        self._draw()
+        self.win.after(1000, self._draw_loop)
+
+    def _draw(self):
+        c = self.canvas
+        c.delete("all")
+        W, H, x0, x1, y0, y1 = self._geometry()
+        span = self.RANGES.get(self.range.get(), 300)
+        now = time.time()
+        start = now - span
+        series = [[(t, v) for t, v in list(w.history) if t >= start] for w in self.workers]
+
+        good = [v for pts in series for _, v in pts if v is not None]
+        top = max(good, default=0)
+        step = next((s for s in (5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 5000)
+                     if top / s <= 5), 10000)
+        ymax = max(step * 5 if top == 0 else step * (int(top // step) + 1), step)
+        lane = 8  # protita host er loss er jonno niche alada sari
+        loss_band = lane * len(self.workers) + 6
+        plot_y1 = y1 - loss_band
+
+        def X(t):
+            return x0 + (t - start) / span * (x1 - x0)
+
+        def Y(v):
+            return plot_y1 - v / ymax * (plot_y1 - y0)
+
+        # grid + y axis
+        v = 0
+        while v <= ymax:
+            y = Y(v)
+            c.create_line(x0, y, x1, y, fill=self.GRID if v else self.AXIS)
+            c.create_text(x0 - 6, y, text=f"{v:g}", anchor="e", fill=self.INK2, font=("Segoe UI", 9))
+            v += step
+        c.create_text(14, (y0 + plot_y1) / 2, text="ms", fill=self.INK2, font=("Segoe UI", 9))
+
+        # x axis: somoy
+        ticks = 6
+        for i in range(ticks + 1):
+            t = start + span * i / ticks
+            c.create_text(X(t), y1 + 12, text=datetime.fromtimestamp(t).strftime("%H:%M:%S"),
+                          fill=self.INK2, font=("Segoe UI", 9))
+
+        # loss dag: protita host er nijer sari, sarir shuru te host er rong
+        for i, pts in enumerate(series):
+            ly0 = plot_y1 + 6 + i * lane
+            c.create_rectangle(x0 - 10, ly0 + 1, x0 - 4, ly0 + lane - 2,
+                               fill=self.COLORS[i], outline="")
+            for t, val in pts:
+                if val is None:
+                    x = X(t)
+                    c.create_rectangle(x - 2, ly0 + 1, x + 2, ly0 + lane - 2, fill=self.LOSS, outline="")
+
+        # line: loss e line bhenge jay
+        for i, pts in enumerate(series):
+            seg = []
+            for t, val in pts + [(None, None)]:
+                if val is None:
+                    if len(seg) >= 4:
+                        c.create_line(*seg, fill=self.COLORS[i], width=2)
+                    elif len(seg) == 2:
+                        c.create_oval(seg[0] - 2, seg[1] - 2, seg[0] + 2, seg[1] + 2,
+                                      fill=self.COLORS[i], outline="")
+                    seg = []
+                else:
+                    seg += [X(t), Y(val)]
+
+        self._series, self._X, self._start, self._span = series, X, start, span
+        if self.mouse_x is not None:
+            self._draw_hover()
+
+    def _hover(self, event):
+        self.mouse_x = event.x
+        self._draw_hover()
+
+    def _draw_hover(self):
+        c = self.canvas
+        c.delete("hover")
+        W, H, x0, x1, y0, y1 = self._geometry()
+        x = self.mouse_x
+        if x is None or not x0 <= x <= x1:
+            return
+        t = self._start + (x - x0) / (x1 - x0) * self._span
+        c.create_line(x, y0, x, y1, fill=self.AXIS, dash=(3, 3), tags="hover")
+        lines = [datetime.fromtimestamp(t).strftime("%H:%M:%S")]
+        for i, pts in enumerate(self._series):
+            near = min(pts, key=lambda p: abs(p[0] - t), default=None)
+            if near is None or abs(near[0] - t) > max(3, self._span / 200):
+                text = "-"
+            else:
+                text = "LOSS" if near[1] is None else f"{near[1]:.0f} ms"
+            lines.append(f"{self.workers[i].name}: {text}")
+        label = "\n".join(lines)
+        tx = x + 10 if x < (x0 + x1) / 2 else x - 10
+        anchor = "nw" if x < (x0 + x1) / 2 else "ne"
+        item = c.create_text(tx, y0 + 6, text=label, anchor=anchor, fill=self.INK,
+                             font=("Segoe UI", 9), tags="hover")
+        bx = c.bbox(item)
+        bg = c.create_rectangle(bx[0] - 6, bx[1] - 4, bx[2] + 6, bx[3] + 4,
+                                fill="#ffffff", outline=self.AXIS, tags="hover")
+        c.tag_lower(bg, item)
 
 
 if __name__ == "__main__":
