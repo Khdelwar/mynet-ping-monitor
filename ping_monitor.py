@@ -21,17 +21,18 @@ import threading
 import time
 import tkinter as tk
 from datetime import datetime
-from tkinter import messagebox, ttk
+from tkinter import messagebox, simpledialog, ttk
 
 IS_WINDOWS = platform.system() == "Windows"
 APP_DIR = os.path.dirname(os.path.abspath(sys.argv[0]))
 CONFIG_FILE = os.path.join(APP_DIR, "ping_monitor_hosts.json")
 LOG_FILE = os.path.join(APP_DIR, "ping_monitor_log.txt")
 
+DEFAULT_TIMEOUT_MS = 1000
 DEFAULT_HOSTS = [
-    {"name": "Google DNS", "host": "8.8.8.8"},
-    {"name": "Cloudflare DNS", "host": "1.1.1.1"},
-    {"name": "Facebook", "host": "facebook.com"},
+    {"name": "Google DNS", "host": "8.8.8.8", "timeout_ms": 1000},
+    {"name": "Cloudflare DNS", "host": "1.1.1.1", "timeout_ms": 1000},
+    {"name": "Facebook", "host": "facebook.com", "timeout_ms": 1000},
 ]
 
 if IS_WINDOWS:
@@ -52,6 +53,14 @@ def resolve_ip(host):
         return host
     try:
         return socket.gethostbyname(host)
+    except OSError:
+        return None
+
+
+def reverse_name(ip):
+    """IP theke host name (reverse DNS). Na pele None."""
+    try:
+        return socket.gethostbyaddr(ip)[0]
     except OSError:
         return None
 
@@ -79,10 +88,12 @@ def do_ping(host, timeout_ms):
 
 
 class HostWorker:
-    def __init__(self, name, host):
+    def __init__(self, name, host, timeout_ms=DEFAULT_TIMEOUT_MS):
         self.name = name
         self.host = host
+        self.timeout_ms = timeout_ms
         self.ip = host if is_ip(host) else None
+        self.host_name = None if is_ip(host) else host  # IP dile reverse DNS theke ashbe
         self.sent = 0
         self.lost = 0
         self.consecutive_lost = 0
@@ -119,7 +130,7 @@ class App:
         self.running = False
         self.muted = tk.BooleanVar(value=False)
         self.interval = tk.DoubleVar(value=1.0)
-        self.timeout = tk.IntVar(value=1000)
+        self.new_timeout = tk.IntVar(value=DEFAULT_TIMEOUT_MS)
         self.alert_after = tk.IntVar(value=1)
         self.high_ms = tk.IntVar(value=150)
         self.last_beep = 0.0
@@ -141,7 +152,11 @@ class App:
         self.host_entry = ttk.Entry(top, width=22)
         self.host_entry.pack(side="left", padx=(2, 8))
         self.host_entry.bind("<Return>", lambda e: self._add_host())
+        ttk.Label(top, text="Timeout (ms):").pack(side="left")
+        ttk.Spinbox(top, from_=200, to=10000, increment=100, width=6,
+                    textvariable=self.new_timeout).pack(side="left", padx=(2, 8))
         ttk.Button(top, text="+ Add", command=self._add_host).pack(side="left")
+        ttk.Button(top, text="Timeout set", command=self._set_timeout_selected).pack(side="left", padx=(4, 0))
         ttk.Button(top, text="Remove", command=self._remove_selected).pack(side="left", padx=4)
         ttk.Button(top, text="Reset count", command=self._reset_counts).pack(side="left")
 
@@ -150,9 +165,6 @@ class App:
         ttk.Label(opts, text="Interval (sec):").pack(side="left")
         ttk.Spinbox(opts, from_=0.5, to=60, increment=0.5, width=5,
                     textvariable=self.interval).pack(side="left", padx=(2, 10))
-        ttk.Label(opts, text="Timeout (ms):").pack(side="left")
-        ttk.Spinbox(opts, from_=200, to=5000, increment=100, width=6,
-                    textvariable=self.timeout).pack(side="left", padx=(2, 10))
         ttk.Label(opts, text="Awaj dibe koyta loss por por:").pack(side="left")
         ttk.Spinbox(opts, from_=1, to=20, width=4,
                     textvariable=self.alert_after).pack(side="left", padx=(2, 10))
@@ -164,10 +176,10 @@ class App:
         self.start_btn = ttk.Button(opts, text="▶ Start", command=self._toggle)
         self.start_btn.pack(side="right")
 
-        cols = ("name", "host", "ip", "status", "rtt", "sent", "lost", "loss", "recent", "down")
+        cols = ("name", "host", "ip", "timeout", "status", "rtt", "sent", "lost", "loss", "recent", "down")
         self.tree = ttk.Treeview(self.root, columns=cols, show="headings")
         heads = {
-            "name": ("Name", 140), "host": ("Host", 150), "ip": ("IP", 120), "status": ("Status", 90),
+            "name": ("Name", 140), "host": ("Host", 150), "ip": ("IP", 120), "timeout": ("Timeout ms", 90), "status": ("Status", 90),
             "rtt": ("Last ms", 70), "sent": ("Sent", 60), "lost": ("Lost", 60),
             "loss": ("Loss %", 70), "recent": ("Sesh 20 te loss", 110),
             "down": ("Sesh loss somoy", 150),
@@ -180,6 +192,7 @@ class App:
         self.tree.tag_configure("down", background="#ffc9c9")
         self.tree.tag_configure("idle", background="#ffffff")
         self.tree.pack(fill="both", expand=True, padx=8)
+        self.tree.bind("<Double-1>", self._edit_timeout_dialog)
 
         self.status = ttk.Label(self.root, text="Ready", padding=6, anchor="w")
         self.status.pack(fill="x")
@@ -193,12 +206,16 @@ class App:
                     hosts = json.load(f)
             except Exception:
                 pass
-        self.workers = [HostWorker(h["name"], h["host"]) for h in hosts]
+        self.workers = [
+            HostWorker(h["name"], h["host"], int(h.get("timeout_ms", DEFAULT_TIMEOUT_MS)))
+            for h in hosts
+        ]
 
     def _save_hosts(self):
         try:
             with open(CONFIG_FILE, "w", encoding="utf-8") as f:
-                json.dump([{"name": w.name, "host": w.host} for w in self.workers],
+                json.dump([{"name": w.name, "host": w.host, "timeout_ms": w.timeout_ms}
+                           for w in self.workers],
                           f, indent=2, ensure_ascii=False)
         except Exception as e:
             self.status.config(text=f"Save hoyni: {e}")
@@ -215,7 +232,10 @@ class App:
         if any(w.host == host for w in self.workers):
             messagebox.showinfo("Ache", f"{host} already list e ache.")
             return
-        w = HostWorker(name, host)
+        timeout = self._read_new_timeout()
+        if timeout is None:
+            return
+        w = HostWorker(name, host, timeout)
         self.workers.append(w)
         if self.running:
             self._start_worker(w)
@@ -223,6 +243,46 @@ class App:
         self.name_entry.delete(0, "end")
         self.host_entry.delete(0, "end")
         self._refresh_table()
+
+    def _read_new_timeout(self):
+        try:
+            value = int(self.new_timeout.get())
+        except Exception:
+            value = 0
+        if not 100 <= value <= 30000:
+            messagebox.showwarning("Bhul timeout", "Timeout 100 theke 30000 ms er moddhe din.")
+            return None
+        return value
+
+    def _set_timeout_selected(self):
+        """Select kora host gulo te upore lekha timeout bosay."""
+        sel = set(self.tree.selection())
+        if not sel:
+            messagebox.showinfo("Select korun", "Table theke ek ba ekadhik host select korun.")
+            return
+        timeout = self._read_new_timeout()
+        if timeout is None:
+            return
+        for w in self.workers:
+            if w.host in sel:
+                w.timeout_ms = timeout
+        self._save_hosts()
+        self._refresh_table()
+
+    def _edit_timeout_dialog(self, event):
+        """Row e double-click korle oi host er timeout bodlano jay."""
+        iid = self.tree.identify_row(event.y)
+        w = next((w for w in self.workers if w.host == iid), None)
+        if w is None:
+            return
+        value = simpledialog.askinteger(
+            "Timeout", f"{w.name} ({w.host}) er timeout (ms):",
+            initialvalue=w.timeout_ms, minvalue=100, maxvalue=30000, parent=self.root,
+        )
+        if value:
+            w.timeout_ms = value
+            self._save_hosts()
+            self._refresh_table()
 
     def _remove_selected(self):
         sel = set(self.tree.selection())
@@ -271,12 +331,10 @@ class App:
             # Host name hole IP ber kori, protita 60 ping por abar check (IP bodlate pare)
             if not is_ip(w.host) and (w.ip is None or count % 60 == 0):
                 w.ip = resolve_ip(w.host) or w.ip
+            if is_ip(w.host) and count == 0:
+                w.host_name = reverse_name(w.host)
             count += 1
-            try:
-                timeout = int(self.timeout.get())
-            except Exception:
-                timeout = 1000
-            rtt = do_ping(w.host, timeout)
+            rtt = do_ping(w.host, w.timeout_ms)
             if w.stop_event.is_set():
                 break
             w.sent += 1
@@ -351,7 +409,7 @@ class App:
             else:
                 status, tag = "OK", "ok"
             vals = (
-                w.name, "-" if is_ip(w.host) else w.host, w.ip or "...", status,
+                w.name, w.host_name or "-", w.ip or "...", w.timeout_ms, status,
                 "-" if w.last_rtt is None else f"{w.last_rtt:.0f}",
                 w.sent, w.lost, f"{w.loss_pct:.1f}%",
                 f"{w.recent_loss_pct:.0f}%", w.last_down_at or "-",
